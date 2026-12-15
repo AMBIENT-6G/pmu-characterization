@@ -13,7 +13,8 @@ included, and each range must be evenly divisible by its step.
 Example:
     python pmu_characterization.py --smu-resource ASRL7::INSTR \\
         --smc-resource TCPIP0::192.168.1.100::inst0::INSTR \\
-        --ic-name "harvester IC" --output characterization.csv
+        --ic-name "harvester IC" --metadata operator "Jane Doe" \\
+        --metadata lot A123 --output characterization.csv
 
 Use --help for all instrument, sweep, and output options. The output CSV
 contains frequency, power, SMU source voltage, measured voltage, and measured
@@ -111,7 +112,9 @@ def create_argument_parser() -> argparse.ArgumentParser:
         ),
         epilog=(
             "Frequency ranges are given in MHz and may be repeated. "
-            "For example: --frequency-range 860 880 --frequency-range 915 930"
+            "For example: --frequency-range 860 880 --frequency-range 915 930. "
+            "Add metadata with repeated pairs, e.g. "
+            "--metadata operator \"Jane Doe\" --metadata lot A123."
         ),
     )
     parser.add_argument(
@@ -207,6 +210,16 @@ def create_argument_parser() -> argparse.ArgumentParser:
         help="Energy-harvesting IC being characterized (default: unspecified).",
     )
     parser.add_argument(
+        "--metadata",
+        action="append",
+        nargs=2,
+        metavar=("KEY", "VALUE"),
+        help=(
+            "Additional CSV metadata as a key/value pair; repeat for each "
+            "pair."
+        ),
+    )
+    parser.add_argument(
         "--output",
         default="pmu_characterization.csv",
         metavar="CSV",
@@ -224,6 +237,31 @@ def main() -> None:
         parser.error("--settling-time must be zero or greater.")
     if args.current_compliance <= 0:
         parser.error("--current-compliance must be greater than zero.")
+
+    additional_metadata = args.metadata or []
+    additional_metadata_keys = [key for key, _ in additional_metadata]
+    if len(additional_metadata_keys) != len(set(additional_metadata_keys)):
+        parser.error("Additional metadata keys must be unique.")
+
+    reserved_metadata_keys = {
+        "energy_harvesting_ic",
+        "smu_instrument",
+        "signal_generator",
+        "frequency_ranges_MHz",
+        "frequency_step_MHz",
+        "power_range_dBm",
+        "source_voltage_range_V",
+        "current_compliance_A",
+        "measurement_nplc",
+        "auto_zero",
+        "settling_time_s",
+    }
+    conflicting_keys = sorted(set(additional_metadata_keys) & reserved_metadata_keys)
+    if conflicting_keys:
+        parser.error(
+            "Additional metadata cannot replace built-in metadata: "
+            + ", ".join(conflicting_keys)
+        )
 
     frequency_ranges_mhz = args.frequency_range or [(850.0, 950.0), (2450.0, 2550.0)]
     try:
@@ -336,6 +374,7 @@ def main() -> None:
         "auto_zero": True,
         "settling_time_s": args.settling_time,
     }
+    metadata.update(additional_metadata)
     kul.data.save_csv(data, metadata, args.output)
     print(f"Saved {len(data)} measurement points to {args.output}")
 
