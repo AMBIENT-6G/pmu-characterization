@@ -38,6 +38,27 @@ import kul.inst
 import pandas as pd
 
 
+CSV_SAVE_INTERVAL = 10
+CSV_COLUMNS = [
+    "frequency_Hz",
+    "power_dBm",
+    "source_voltage_V",
+    "voltage_V",
+    "current_A",
+]
+
+
+def save_measurements(
+    records: list[dict[str, float]],
+    metadata: dict,
+    output: str,
+) -> pd.DataFrame:
+    """Save the current measurement records to CSV and return them as a DataFrame."""
+    data = pd.DataFrame(records, columns=CSV_COLUMNS)
+    kul.data.save_csv(data, metadata, output)
+    return data
+
+
 def build_sweep(start: float, stop: float, step: float, name: str) -> list[float]:
     """Build an inclusive sweep and reject ranges that cannot land on the stop."""
     if step <= 0:
@@ -302,81 +323,85 @@ def main() -> None:
         configure_generator(generator)
         cleanup.callback(generator.write, ":output:state off")
 
+        metadata = {
+            "energy_harvesting_ic": args.ic_name,
+            "smu_instrument": smu_idn,
+            "signal_generator": generator_idn,
+            "frequency_ranges_MHz": [
+                {"start": start, "stop": stop}
+                for start, stop in frequency_ranges_mhz
+            ],
+            "frequency_step_MHz": args.frequency_step,
+            "power_range_dBm": {
+                "start": args.power_start,
+                "stop": args.power_stop,
+                "step": args.power_step,
+            },
+            "source_voltage_range_V": {
+                "start": args.smu_voltage_start,
+                "stop": args.smu_voltage_stop,
+                "step": args.smu_voltage_step,
+            },
+            "current_compliance_A": args.current_compliance,
+            "measurement_nplc": 10,
+            "auto_zero": True,
+            "settling_time_s": args.settling_time,
+        }
+        metadata.update(additional_metadata)
+
         # Enable the SMU only after both instruments are configured.
         smu.write(":output:state on")
         smu.query("*opc?")
 
-        for frequency_sweep_mhz in frequency_sweeps:
-            for frequency_mhz in frequency_sweep_mhz:
-                frequency_hz = frequency_mhz * 1e6
-                for power_dbm in power_sweep:
-                    generator.write(f":source:frequency {frequency_hz}")
-                    generator.write(
-                        ":source:power:level:immediate:amplitude "
-                        f"{power_dbm}"
-                    )
-                    generator.query("*opc?")
-                    generator.write(":output:state on")
-                    for source_voltage_v in smu_voltage_sweep:
-                        smu.write(
-                            f":source:voltage:level {source_voltage_v}"
+        last_saved_count = 0
+        try:
+            for frequency_sweep_mhz in frequency_sweeps:
+                for frequency_mhz in frequency_sweep_mhz:
+                    frequency_hz = frequency_mhz * 1e6
+                    for power_dbm in power_sweep:
+                        generator.write(f":source:frequency {frequency_hz}")
+                        generator.write(
+                            ":source:power:level:immediate:amplitude "
+                            f"{power_dbm}"
                         )
-                        smu.query("*opc?")
-                        time.sleep(args.settling_time)
+                        generator.query("*opc?")
+                        generator.write(":output:state on")
+                        for source_voltage_v in smu_voltage_sweep:
+                            smu.write(
+                                f":source:voltage:level {source_voltage_v}"
+                            )
+                            smu.query("*opc?")
+                            time.sleep(args.settling_time)
 
-                        voltage_v, current_a = read_voltage_current(smu)
-                        records.append(
-                            {
-                                "frequency_Hz": frequency_hz,
-                                "power_dBm": power_dbm,
-                                "source_voltage_V": source_voltage_v,
-                                "voltage_V": voltage_v,
-                                "current_A": current_a,
-                            }
-                        )
-                        print(
-                            f"{frequency_mhz:g} MHz, {power_dbm:g} dBm, "
-                            f"SMU {source_voltage_v:g} V: "
-                            f"{voltage_v:.8g} V, {current_a:.8g} A"
-                        )
+                            voltage_v, current_a = read_voltage_current(smu)
+                            records.append(
+                                {
+                                    "frequency_Hz": frequency_hz,
+                                    "power_dBm": power_dbm,
+                                    "source_voltage_V": source_voltage_v,
+                                    "voltage_V": voltage_v,
+                                    "current_A": current_a,
+                                }
+                            )
+                            print(
+                                f"{frequency_mhz:g} MHz, {power_dbm:g} dBm, "
+                                f"SMU {source_voltage_v:g} V: "
+                                f"{voltage_v:.8g} V, {current_a:.8g} A"
+                            )
 
-    data = pd.DataFrame(
-        records,
-        columns=[
-            "frequency_Hz",
-            "power_dBm",
-            "source_voltage_V",
-            "voltage_V",
-            "current_A",
-        ],
-    )
-    metadata = {
-        "energy_harvesting_ic": args.ic_name,
-        "smu_instrument": smu_idn,
-        "signal_generator": generator_idn,
-        "frequency_ranges_MHz": [
-            {"start": start, "stop": stop}
-            for start, stop in frequency_ranges_mhz
-        ],
-        "frequency_step_MHz": args.frequency_step,
-        "power_range_dBm": {
-            "start": args.power_start,
-            "stop": args.power_stop,
-            "step": args.power_step,
-        },
-        "source_voltage_range_V": {
-            "start": args.smu_voltage_start,
-            "stop": args.smu_voltage_stop,
-            "step": args.smu_voltage_step,
-        },
-        "current_compliance_A": args.current_compliance,
-        "measurement_nplc": 10,
-        "auto_zero": True,
-        "settling_time_s": args.settling_time,
-    }
-    metadata.update(additional_metadata)
-    kul.data.save_csv(data, metadata, args.output)
-    print(f"Saved {len(data)} measurement points to {args.output}")
+                            if len(records) % CSV_SAVE_INTERVAL == 0:
+                                save_measurements(records, metadata, args.output)
+                                last_saved_count = len(records)
+                                print(
+                                    f"Saved {len(records)} measurement points "
+                                    f"to {args.output}"
+                                )
+        finally:
+            if len(records) > last_saved_count:
+                save_measurements(records, metadata, args.output)
+
+    data = pd.DataFrame(records, columns=CSV_COLUMNS)
+    print(f"Completed {len(data)} measurement points in {args.output}")
 
 
 if __name__ == "__main__":
