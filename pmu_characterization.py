@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Characterize an RF energy-harvesting IC with a Keithley 2425 and R&S SMC100A.
 
-The script sets the Keithley SMU to source 1 V and measure voltage and current
-while the SMC100A steps through each frequency and power combination. Current
-measurements use 10 power-line cycles (PLC) and auto-zero for higher accuracy;
-allow a long run time for the default sweep.
+The script sweeps the Keithley SMU source voltage from 250 mV to 2 V while
+measuring voltage and current as the SMC100A steps through each frequency and
+power combination. Current measurements use 10 power-line cycles (PLC) and
+auto-zero for higher accuracy; allow a long run time for the default sweep.
 
 By default, the script sweeps 850-950 MHz and 2450-2550 MHz in 1 MHz steps,
 with input power swept from -20 to +10 dBm in 1 dB steps. Both endpoints are
@@ -16,8 +16,9 @@ Example:
         --ic-name "harvester IC" --output characterization.csv
 
 Use --help for all instrument, sweep, and output options. The output CSV
-contains frequency, power, measured voltage, and measured current for every
-point, with sweep and instrument metadata written by kul.data.save_csv.
+contains frequency, power, SMU source voltage, measured voltage, and measured
+current for every point, with sweep and instrument metadata written by
+kul.data.save_csv.
 
 This program is free software: you can redistribute it and/or modify it under
 the terms of the GNU General Public License version 3 as published by the Free
@@ -54,14 +55,18 @@ def build_sweep(start: float, stop: float, step: float, name: str) -> list[float
     ]
 
 
-def configure_smu(smu: kul.inst.K2425, current_compliance_a: float) -> None:
-    """Configure the Keithley 2425 for a fixed 1 V source and accurate V/I reads."""
+def configure_smu(
+    smu: kul.inst.K2425,
+    current_compliance_a: float,
+    source_voltage_v: float,
+) -> None:
+    """Configure the Keithley 2425 source and accurate V/I readings."""
     smu.reset()
     smu.write("*cls")
     smu.write(":source:function voltage")
     smu.write(":source:voltage:mode fixed")
     smu.write(":source:voltage:range 2")
-    smu.write(":source:voltage:level 1")
+    smu.write(f":source:voltage:level {source_voltage_v}")
     smu.write(f":sense:current:protection:level {current_compliance_a}")
 
     # Concurrent sensing records the DUT voltage as well as its current.
@@ -102,7 +107,7 @@ def create_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Sweep an R&S SMC100A signal generator while a Keithley 2425 "
-            "sources 1 V and measures the energy-harvesting IC."
+            "sweeps its source voltage and measures the energy-harvesting IC."
         ),
         epilog=(
             "Frequency ranges are given in MHz and may be repeated. "
@@ -162,6 +167,27 @@ def create_argument_parser() -> argparse.ArgumentParser:
         help="Input-power step in dB (default: 1).",
     )
     parser.add_argument(
+        "--smu-voltage-start",
+        type=float,
+        default=0.25,
+        metavar="VOLTS",
+        help="Starting SMU source voltage in volts (default: 0.25).",
+    )
+    parser.add_argument(
+        "--smu-voltage-stop",
+        type=float,
+        default=2.0,
+        metavar="VOLTS",
+        help="Ending SMU source voltage in volts (default: 2).",
+    )
+    parser.add_argument(
+        "--smu-voltage-step",
+        type=float,
+        default=0.25,
+        metavar="VOLTS",
+        help="SMU source-voltage step in volts (default: 0.25).",
+    )
+    parser.add_argument(
         "--settling-time",
         type=float,
         default=1.0,
@@ -190,7 +216,7 @@ def create_argument_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    """Run the RF sweep and save all measured points with metadata."""
+    """Run the source-voltage and RF sweeps and save measurements with metadata."""
     parser = create_argument_parser()
     args = parser.parse_args()
 
@@ -211,8 +237,17 @@ def main() -> None:
             args.power_step,
             "Power",
         )
+        smu_voltage_sweep = build_sweep(
+            args.smu_voltage_start,
+            args.smu_voltage_stop,
+            args.smu_voltage_step,
+            "SMU voltage",
+        )
     except ValueError as error:
         parser.error(str(error))
+
+    if any(abs(voltage_v) > 2.0 for voltage_v in smu_voltage_sweep):
+        parser.error("SMU voltage sweep values must be between -2 V and 2 V.")
 
     records: list[dict[str, float]] = []
     with ExitStack() as cleanup:
@@ -221,7 +256,7 @@ def main() -> None:
         smu.visa_interface.timeout = 120000
         smu_idn = smu.query("*idn?")
         smu.idn = smu_idn
-        configure_smu(smu, args.current_compliance)
+        configure_smu(smu, args.current_compliance, smu_voltage_sweep[0])
 
         generator = kul.inst.SMC100A(args.smc_resource, "")
         generator_idn = generator.query("*idn?")
@@ -244,25 +279,38 @@ def main() -> None:
                     )
                     generator.query("*opc?")
                     generator.write(":output:state on")
-                    time.sleep(args.settling_time)
+                    for source_voltage_v in smu_voltage_sweep:
+                        smu.write(
+                            f":source:voltage:level {source_voltage_v}"
+                        )
+                        smu.query("*opc?")
+                        time.sleep(args.settling_time)
 
-                    voltage_v, current_a = read_voltage_current(smu)
-                    records.append(
-                        {
-                            "frequency_Hz": frequency_hz,
-                            "power_dBm": power_dbm,
-                            "voltage_V": voltage_v,
-                            "current_A": current_a,
-                        }
-                    )
-                    print(
-                        f"{frequency_mhz:g} MHz, {power_dbm:g} dBm: "
-                        f"{voltage_v:.8g} V, {current_a:.8g} A"
-                    )
+                        voltage_v, current_a = read_voltage_current(smu)
+                        records.append(
+                            {
+                                "frequency_Hz": frequency_hz,
+                                "power_dBm": power_dbm,
+                                "source_voltage_V": source_voltage_v,
+                                "voltage_V": voltage_v,
+                                "current_A": current_a,
+                            }
+                        )
+                        print(
+                            f"{frequency_mhz:g} MHz, {power_dbm:g} dBm, "
+                            f"SMU {source_voltage_v:g} V: "
+                            f"{voltage_v:.8g} V, {current_a:.8g} A"
+                        )
 
     data = pd.DataFrame(
         records,
-        columns=["frequency_Hz", "power_dBm", "voltage_V", "current_A"],
+        columns=[
+            "frequency_Hz",
+            "power_dBm",
+            "source_voltage_V",
+            "voltage_V",
+            "current_A",
+        ],
     )
     metadata = {
         "energy_harvesting_ic": args.ic_name,
@@ -278,7 +326,11 @@ def main() -> None:
             "stop": args.power_stop,
             "step": args.power_step,
         },
-        "source_voltage_V": 1.0,
+        "source_voltage_range_V": {
+            "start": args.smu_voltage_start,
+            "stop": args.smu_voltage_stop,
+            "step": args.smu_voltage_step,
+        },
         "current_compliance_A": args.current_compliance,
         "measurement_nplc": 10,
         "auto_zero": True,
